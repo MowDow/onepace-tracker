@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         One Pace Tracker – Auto-Zeit
 // @namespace    https://mowdow.github.io/onepace-tracker/
-// @version      1.7.0
+// @version      1.8.0
 // @description  Meldet die Abspielposition des eingebetteten Drive-Players an den One Pace Tracker und springt beim Laden an die gespeicherte Stelle.
 // @match        https://youtube.googleapis.com/embed/*
 // @match        https://www.youtube.com/embed/*
@@ -14,7 +14,7 @@
 (function () {
   "use strict";
   const TRACKER = "https://mowdow.github.io";   // Nachrichten gehen nur an diese Seite
-  const VERSION = "1.7.0";
+  const VERSION = "1.8.0";
   if (window.top === window) return;              // nur eingebettet (im Tracker) aktiv
 
   let video = null;
@@ -121,7 +121,7 @@
   // Auf Touch-Geräten bleibt die Player-Leiste im (Tracker-)Vollbild sonst stehen.
   // Erster Tipp bei ausgeblendeter Leiste zeigt sie nur an (wie gewohnt), löst also kein Pause/Play aus.
   const BAR_SEL = [".ytp-chrome-bottom", ".ytp-gradient-bottom", ".ytp-chrome-top", ".ytp-gradient-top"];
-  let fsMode = false, barHidden = false, hideTimer = null, swallowUntil = 0;
+  let fsMode = false, barHidden = false, hideTimer = null, swallowUntil = 0, barInputAt = 0;
   function setBar(hidden) {
     barHidden = hidden;
     for (const sel of BAR_SEL) {
@@ -133,30 +133,44 @@
     const mp = document.getElementById("movie_player");
     if (mp) { if (hidden) mp.style.setProperty("cursor", "none", "important"); else mp.style.removeProperty("cursor"); }
   }
+  // Offenes Einstellungs-/Geschwindigkeitsmenü → Leiste nicht wegblenden
+  const popupOpen = () => [...document.querySelectorAll(".ytp-popup")].some((p) => p.offsetParent !== null && getComputedStyle(p).display !== "none");
+  function hideIfPlaying() { if (video && !video.paused && !popupOpen()) setBar(true); }
+  function hideIn(ms) { clearTimeout(hideTimer); hideTimer = setTimeout(hideIfPlaying, ms); }
   function armHide() {
-    clearTimeout(hideTimer);
     if (!fsMode) return;
-    hideTimer = setTimeout(() => { if (fsMode && video && !video.paused) setBar(true); }, 3000);
+    const sinceBar = Date.now() - barInputAt;      // kurz nach einer Leisten-Eingabe gilt deren 2-s-Frist
+    hideIn(sinceBar < 2000 ? 2000 - sinceBar : 3000);
   }
   function setFsMode(on) {
     fsMode = on;
-    if (!on) { clearTimeout(hideTimer); setBar(false); } else armHide();
+    if (on) armHide();      // beim Verlassen nichts zurücksetzen – eine laufende 2-s-Frist bleibt bestehen
   }
   const onActivity = (ev) => {
-    if (!fsMode) return;
     const tap = ev.type === "touchstart" || ev.type === "pointerdown" || ev.type === "mousedown";
     if (barHidden && tap) {
       swallowUntil = Date.now() + 400;          // dieser Tipp blendet nur die Leiste ein
       ev.preventDefault(); ev.stopImmediatePropagation();
       setBar(false);
+      hideIn(3000);                              // ohne weitere Eingabe nach 3 s wieder weg
+      return;
     } else if (barHidden && ev.type !== "keydown") {
       setBar(false);
     }
-    armHide();
+    if (fsMode) armHide();
+  };
+  // Eingabe direkt in der Leiste (Play, ±10 s, Zeitleiste …) → Leiste nach 2 s ausblenden
+  const onBarInput = (ev) => {
+    if (Date.now() < swallowUntil) return;
+    const t = ev.target;
+    if (!t || !t.closest || !t.closest(".ytp-chrome-bottom, .ytp-chrome-top")) return;
+    barInputAt = Date.now();
+    hideIn(2000);
   };
   const swallow = (ev) => { if (Date.now() < swallowUntil) { ev.preventDefault(); ev.stopImmediatePropagation(); } };
   ["touchstart", "pointerdown", "mousedown", "mousemove", "keydown"].forEach((t) => window.addEventListener(t, onActivity, { capture: true, passive: false }));
   ["touchend", "pointerup", "mouseup", "click"].forEach((t) => window.addEventListener(t, swallow, { capture: true, passive: false }));
+  ["pointerup", "click", "keyup"].forEach((t) => window.addEventListener(t, onBarInput, true));
 
   // Nächste Folge automatisch starten: mehrere Wege, weil der Player je nach Version anders reagiert.
   // Kann vom Browser blockiert werden (Autoplay-Regeln) – dann passiert einfach nichts.
@@ -202,7 +216,7 @@
       hasPlayed = true;
     });
     v.addEventListener("pause", () => { if (!v.ended) report(true); clearTimeout(hideTimer); setBar(false); });
-    v.addEventListener("playing", armHide);
+    v.addEventListener("playing", () => { if (fsMode) armHide(); });
     v.addEventListener("seeked", () => { if (v.paused) report(true); });
     v.addEventListener("timeupdate", () => { if (!v.paused && Date.now() - lastSent > 10000) report(false); });
     v.addEventListener("ended", () => send({ type: "ended", d: v.duration }));

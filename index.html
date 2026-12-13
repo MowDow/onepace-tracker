@@ -750,7 +750,7 @@ function renderToggles() {
     mk("autoPlay", "Nächste Folge automatisch starten", "experimentell – kann vom Browser blockiert werden", !prefs.autoNext),
     mk("autoFs", "Beim ersten Play Vollbild", "Android: zusätzlich Querformat"),
   );
-  if (usSeen && verLt(usVer, "1.7.0")) box.append(el("div", { class: "toggleNote" }, "Vollbild braucht Userscript v1.7.0 – bitte aktualisieren."));
+  if (usSeen && verLt(usVer, "1.8.0")) box.append(el("div", { class: "toggleNote" }, "Neue Player-Funktionen brauchen Userscript v1.8.0 – bitte aktualisieren."));
   if (!usSeen) box.append(el("div", { class: "toggleNote" }, "Funktioniert nur mit installiertem Auto-Zeit-Userscript."));
 }
 
