@@ -1,285 +1,343 @@
 // ==UserScript==
 // @name         One Pace Tracker – Auto-Zeit
 // @namespace    https://mowdow.github.io/onepace-tracker/
-// @version      1.9.0
-// @description  Meldet die Abspielposition des eingebetteten Drive-Players an den One Pace Tracker und springt beim Laden an die gespeicherte Stelle.
+// @version      2.0.0
+// @description  Verbindet den eingebetteten Drive-Player mit dem One Pace Tracker: Zeit speichern/springen, Vollbild beim Start, Leiste automatisch ausblenden.
 // @match        https://youtube.googleapis.com/embed/*
 // @match        https://www.youtube.com/embed/*
+// @match        https://drive.google.com/file/*
 // @grant        none
 // @run-at       document-idle
 // @updateURL    https://raw.githubusercontent.com/MowDow/onepace-tracker/main/userscript/onepace-autotime.user.js
 // @downloadURL  https://raw.githubusercontent.com/MowDow/onepace-tracker/main/userscript/onepace-autotime.user.js
 // ==/UserScript==
 
+// Aufbau des Drive-Players (geprüft am echten Player):
+//   Tracker (mowdow.github.io)
+//     └─ Drive-Seite (drive.google.com/file/…/preview)   ← hier liegt die sichtbare Leiste (Play, ±10 s, 1x, Vollbild)
+//          └─ YouTube-Player (youtube.googleapis.com, controls=0)   ← hier liegt das eigentliche Video
+// Deshalb läuft dieses Script in beiden Ebenen mit unterschiedlichen Aufgaben.
+
 (function () {
   "use strict";
   const TRACKER = "https://mowdow.github.io";   // Nachrichten gehen nur an diese Seite
-  const VERSION = "1.9.0";
+  const VERSION = "2.0.0";
   if (window.top === window) return;              // nur eingebettet (im Tracker) aktiv
+  if (location.hostname === "drive.google.com") driveMain(); else ytMain();
 
-  let video = null;
-  let armed = false;       // erst melden, wenn der Tracker geantwortet hat (sonst würde 0:00 den Stand überschreiben)
-  let pendingSeek = null;
-  let lastSent = 0;
+  // =====================================================================
+  //  YouTube-Ebene: Video, Zeit melden, springen, abspielen
+  // =====================================================================
+  function ytMain() {
+    let video = null;
+    let armed = false;       // erst melden, wenn der Tracker geantwortet hat (sonst würde 0:00 den Stand überschreiben)
+    let pendingSeek = null;
+    let lastSent = 0;
 
-  const send = (msg) => {
-    try { window.top.postMessage(Object.assign({ src: "onepace-us", v: 1, ver: VERSION, api: !!ytp() }, msg), TRACKER); } catch (e) {}
-  };
-
-  window.addEventListener("message", (e) => {
-    if (e.origin !== TRACKER) return;
-    const d = e.data;
-    if (!d || d.src !== "onepace-tr") return;
-    if (typeof d.fs === "boolean") fsPref = d.fs;
-    if (d.type === "seek") {
-      armed = true;
-      if (d.t > 2) { pendingSeek = d.t; trySeek(false); }
-    } else if (d.type === "play") {
-      tryPlay();
-    } else if (d.type === "fs") {
-      setFsMode(!!d.on);
-    } else if (d.type === "diag") {
-      send({ type: "diag-info", info: diag() });
-    } else if (d.type === "resume" && d.t >= 0) {
-      armed = true;
-      resumeAt(d.t);
+    // Firefox isoliert Userscripts: Funktionen, die die Seite an Elemente hängt, sind nur über wrappedJSObject sichtbar
+    const ytp = () => {
+      const el = document.getElementById("movie_player");
+      if (!el) return null;
+      const cands = [];
+      try { if (el.wrappedJSObject) cands.push(el.wrappedJSObject); } catch (e) {}
+      cands.push(el);
+      for (const c of cands) { try { if (typeof c.seekTo === "function" && typeof c.playVideo === "function") return c; } catch (e) {} }
+      return null;
+    };
+    const send = (msg) => {
+      try { window.top.postMessage(Object.assign({ src: "onepace-us", v: 1, ver: VERSION, part: "yt", api: !!ytp() }, msg), TRACKER); } catch (e) {}
+    };
+    function isPlaying() {
+      if ([...document.querySelectorAll("video")].some((v) => !v.paused && !v.ended)) return true;
+      const mp = document.getElementById("movie_player");
+      if (mp && mp.classList.contains("playing-mode")) return true;
+      const p = ytp();
+      try { if (p && typeof p.getPlayerState === "function" && p.getPlayerState() === 1) return true; } catch (e) {}
+      return false;
     }
-  });
 
-  // YouTube-Player im Drive-Player: hat eigene Steuerung (seekTo/playVideo), die auch vor dem ersten Play greift
-  // Firefox isoliert Userscripts: Funktionen, die die Seite an Elemente hängt, sind nur über wrappedJSObject sichtbar
-  const ytp = () => {
-    const el = document.getElementById("movie_player");
-    if (!el) return null;
-    const cands = [];
-    try { if (el.wrappedJSObject) cands.push(el.wrappedJSObject); } catch (e) {}
-    cands.push(el);
-    for (const c of cands) { try { if (typeof c.seekTo === "function" && typeof c.playVideo === "function") return c; } catch (e) {} }
-    return null;
-  };
-  function seekNow(t) {
-    const mp = ytp();
-    try { if (mp) mp.seekTo(t, true); else if (video) video.currentTime = t; } catch (e) {}
+    window.addEventListener("message", (e) => {
+      if (e.origin !== TRACKER) return;
+      const d = e.data;
+      if (!d || d.src !== "onepace-tr") return;
+      if (d.type === "seek") {
+        armed = true;
+        if (d.t > 2) { pendingSeek = d.t; trySeek(false); }
+      } else if (d.type === "play") {
+        tryPlay();
+      } else if (d.type === "diag") {
+        send({ type: "diag-info", info: diag() });
+      } else if (d.type === "resume" && d.t >= 0) {
+        armed = true;
+        resumeAt(d.t);
+      }
+    });
+
+    // Läuft das Video? → an die Drive-Ebene weitergeben (die blendet die Leiste aus)
+    let lastRelay = null, lastRelayAt = 0;
+    setInterval(() => {
+      const playing = isPlaying();
+      if (playing !== lastRelay || Date.now() - lastRelayAt > 2000) {
+        lastRelay = playing; lastRelayAt = Date.now();
+        try { window.parent.postMessage({ src: "onepace-yt", type: "yt-state", playing }, "https://drive.google.com"); } catch (e) {}
+      }
+    }, 250);
+
+    // Vor dem ersten Play landet der Tipp hier (nicht in Drives Ebene) → Drive soll im selben Moment Vollbild machen
+    let hasPlayed = false, firstTapSent = false;
+    const onFirstTap = (ev) => {
+      if (!ev.isTrusted || hasPlayed || firstTapSent) return;
+      if (ev.type === "keydown" && ![" ", "k", "Enter"].includes(ev.key)) return;
+      if (isPlaying()) return;
+      firstTapSent = true;
+      try { window.parent.postMessage({ src: "onepace-yt", type: "first-tap" }, "https://drive.google.com"); } catch (e) {}
+    };
+    window.addEventListener("pointerup", onFirstTap, true);
+    window.addEventListener("click", onFirstTap, true);
+    window.addEventListener("keydown", onFirstTap, true);
+
+    function seekNow(t) {
+      const mp = ytp();
+      try { if (mp) mp.seekTo(t, true); else if (video) video.currentTime = t; } catch (e) {}
+    }
+
+    // "Ab X weiterschauen": an die Stelle springen und abspielen
+    let resumeTimer = null;
+    function resumeAt(t) {
+      pendingSeek = null;
+      send({ type: "resume-ack", t });
+      clearInterval(resumeTimer);
+      let tries = 0;
+      const step = () => {
+        tries++;
+        const cur = video ? video.currentTime : 0;
+        const atSpot = Math.abs(cur - t) < 4;
+        if ((atSpot && video && !video.paused) || tries > 16) {
+          clearInterval(resumeTimer);
+          send({ type: "resumed", ok: atSpot, playing: !!(video && !video.paused), cur: video ? video.currentTime : -1, t });
+          return;
+        }
+        const mp = ytp();
+        try {
+          if (!atSpot) seekNow(t);
+          if (mp && typeof mp.playVideo === "function") mp.playVideo();
+          else if (video) video.play().catch(() => {});
+        } catch (e) {}
+      };
+      step();
+      resumeTimer = setInterval(step, 500);
+    }
+
+    // Nächste Folge automatisch starten (kann vom Browser blockiert werden – dann passiert einfach nichts)
+    let playTimer = null;
+    function tryPlay() {
+      clearInterval(playTimer);
+      let tries = 0;
+      playTimer = setInterval(() => {
+        tries++;
+        if ((video && !video.paused) || tries > 30) { clearInterval(playTimer); return; }
+        try {
+          const mp = ytp();
+          if (mp) mp.playVideo();
+          else if (video) video.play().catch(() => {});
+        } catch (e) {}
+      }, 500);
+    }
+
+    // final=true beim ersten "playing": dann bleibt die Stelle sicher, auch wenn der Player beim Start zurücksetzt
+    function trySeek(final) {
+      if (!video || pendingSeek == null || video.readyState < 1) return;
+      if (Math.abs(video.currentTime - pendingSeek) > 3) seekNow(pendingSeek);
+      if (final) pendingSeek = null;
+    }
+
+    function report(paused) {
+      if (!armed || !video) return;
+      const t = video.currentTime, d = video.duration;
+      if (!isFinite(t) || t < 2) return;
+      send({ type: "pos", t, d: isFinite(d) ? d : 0, paused: !!paused });
+      lastSent = Date.now();
+    }
+
+    function attach(v) {
+      video = v;
+      v.addEventListener("loadedmetadata", () => trySeek(false));
+      v.addEventListener("playing", () => trySeek(true));
+      v.addEventListener("play", () => { hasPlayed = true; });
+      v.addEventListener("pause", () => { if (!v.ended) report(true); });
+      v.addEventListener("seeked", () => { if (v.paused) report(true); });
+      v.addEventListener("timeupdate", () => { if (!v.paused && Date.now() - lastSent > 10000) report(false); });
+      v.addEventListener("ended", () => send({ type: "ended", d: v.duration }));
+      document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") report(true); });
+      window.addEventListener("pagehide", () => report(true));
+      send({ type: "ready" });
+      setTimeout(() => { armed = true; }, 5000);
+    }
+
+    function diag() {
+      const mp = document.getElementById("movie_player");
+      const yn = (x) => (x ? "ja" : "nein");
+      return [`YT v${VERSION}`, `Player:${yn(mp)}`, `Videos:${document.querySelectorAll("video").length}`, `spielt:${yn(isPlaying())}`,
+        `Steuerung:${yn(ytp())}`].join(" | ");
+    }
+
+    send({ type: "hello" });   // sofort melden, auch bevor das Video-Element existiert
+    const find = () => {
+      const v = document.querySelector("video");
+      if (v && v !== video) attach(v);
+    };
+    find();
+    new MutationObserver(find).observe(document.documentElement, { childList: true, subtree: true });
   }
 
-  // "Ab X weiterschauen": an die Stelle springen und abspielen
-  let resumeTimer = null;
-  function resumeAt(t) {
-    pendingSeek = null;
-    send({ type: "resume-ack", t });
-    clearInterval(resumeTimer);
-    let tries = 0;
-    const step = () => {
-      tries++;
-      const cur = video ? video.currentTime : 0;
-      const atSpot = Math.abs(cur - t) < 4;
-      if ((atSpot && video && !video.paused) || tries > 16) {
-        clearInterval(resumeTimer);
-        send({ type: "resumed", ok: atSpot, playing: !!(video && !video.paused), cur: video ? video.currentTime : -1, t });
+  // =====================================================================
+  //  Drive-Ebene: Leiste ausblenden + Vollbild beim ersten Play
+  // =====================================================================
+  function driveMain() {
+    let fsPref = false;          // Schalter "Beim ersten Play Vollbild" (vom Tracker)
+    let fsMode = false;          // Tracker hat sein Ersatz-Vollbild aktiv
+    let playing = false, ytSeen = false, everPlayed = false, fsTried = false, prefsSeen = false;
+    let lastInput = Date.now(), inputDelay = 3000, lastHideAt = 0;
+
+    const send = (msg) => {
+      try { window.top.postMessage(Object.assign({ src: "onepace-us", v: 1, ver: VERSION, part: "drive" }, msg), TRACKER); } catch (e) {}
+    };
+    // Drives Bedien-Ebene über dem Video (enthält Leiste, großen Play-Knopf, Abdunklung)
+    const overlay = () => document.querySelector("section[data-scrim-hide-timeout-ms]");
+    // die Leiste selbst (Zeitleiste + Knöpfe)
+    const inBar = (t) => !!(t && t.closest && t.closest("[data-fullscreen-control-supported]:not(section)"));
+    // Drives Vollbild-Knopf: Tastenkürzel (f) steht in allen Sprachen im Label
+    const fsBtn = () => [...document.querySelectorAll("button[aria-pressed]")]
+      .find((b) => /\(f\)/i.test(b.getAttribute("data-aria-label-off") || b.getAttribute("aria-label") || ""));
+    const isFs = () => !!(document.fullscreenElement || document.webkitFullscreenElement) || (fsBtn() && fsBtn().getAttribute("aria-pressed") === "true");
+    const overlayShown = () => {
+      const ov = overlay(); if (!ov) return false;
+      const cs = getComputedStyle(ov);
+      return cs.display !== "none" && cs.visibility !== "hidden" && parseFloat(cs.opacity || "1") > 0.05;
+    };
+    // offenes Menü (Einstellungen, Geschwindigkeit …) → nicht ausblenden
+    const menuOpen = () => [...document.querySelectorAll("[role=menu],[role=listbox]")].some((m) => {
+      if (!m.offsetHeight) return false;
+      const cs = getComputedStyle(m);
+      return cs.visibility !== "hidden" && parseFloat(cs.opacity || "1") > 0.05;
+    });
+    // Drive glauben lassen, Finger/Maus hätten den Player verlassen → Drive blendet seine Leiste selbst aus
+    function hideNow() {
+      const ov = overlay(); if (!ov) return;
+      lastHideAt = Date.now();
+      for (const t of ["pointerleave", "mouseleave", "pointerout", "mouseout"]) {
+        const opts = { bubbles: t.endsWith("out"), cancelable: false, relatedTarget: null, pointerType: "mouse" };
+        try { ov.dispatchEvent(t.startsWith("pointer") ? new PointerEvent(t, opts) : new MouseEvent(t, opts)); } catch (e) {}
+      }
+    }
+    // Leiste wieder einblenden: Drive glauben lassen, der Finger/Zeiger sei wieder über dem Player
+    let revealN = 0;
+    function revealNow() {
+      const ov = overlay(); if (!ov) return;
+      // jedes Mal eine andere Stelle – Drive ignoriert "Bewegungen" an derselben Position
+      revealN = (revealN + 1) % 7;
+      const r = ov.getBoundingClientRect();
+      const x = r.left + r.width * (0.3 + 0.06 * revealN), y = r.top + r.height * (0.35 + 0.04 * revealN);
+      for (const t of ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove"]) {
+        const opts = { bubbles: !t.endsWith("enter"), cancelable: true, clientX: x, clientY: y, screenX: x, screenY: y, movementX: 7, movementY: 5, pointerType: "mouse" };
+        try { ov.dispatchEvent(t.startsWith("pointer") ? new PointerEvent(t, opts) : new MouseEvent(t, opts)); } catch (e) {}
+      }
+    }
+    function noteInput(onBar) { lastInput = Date.now(); inputDelay = onBar ? 2000 : 3000; }
+
+    // Wächter: läuft + seit der letzten Eingabe 2 s (Leiste/Start) bzw. 3 s (sonst) → Leiste weg
+    setInterval(() => {
+      if (!playing || menuOpen()) return;
+      if (Date.now() - lastInput < inputDelay) return;
+      if (overlayShown() && Date.now() - lastHideAt > 500) hideNow();
+    }, 200);
+
+    // Eingaben mitverfolgen. Einzige Ausnahme: Tipp bei ausgeblendeter Leiste während das Video läuft →
+    // dieser Tipp blendet nur die Leiste ein (Drive würde sonst den unsichtbaren Pause-Knopf auslösen).
+    let swallowUntil = 0;
+    const swallowing = (ev) => {
+      if (Date.now() >= swallowUntil) return false;
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      if (ev.type === "click") swallowUntil = 0;
+      else if (/up$|end$/.test(ev.type)) swallowUntil = Math.min(swallowUntil, Date.now() + 300);
+      return true;
+    };
+    const onDown = (ev) => {
+      if (swallowing(ev)) return;
+      if (ev.isTrusted && playing && !overlayShown()) {
+        swallowUntil = Date.now() + 1500;
+        ev.preventDefault(); ev.stopImmediatePropagation();
+        revealNow(); noteInput(false);
         return;
       }
-      const mp = ytp();
-      try {
-        if (!atSpot) seekNow(t);
-        if (mp && typeof mp.playVideo === "function") mp.playVideo();
-        else if (video) video.play().catch(() => {});
-      } catch (e) {}
+      noteInput(inBar(ev.target));
     };
-    step();
-    resumeTimer = setInterval(step, 500);
-  }
+    const onMove = (ev) => {
+      if (ev.pointerType && ev.pointerType !== "mouse") return;
+      if (!ev.movementX && !ev.movementY) return;
+      noteInput(false);
+    };
+    const onUp = (ev) => { if (swallowing(ev)) return; if (inBar(ev.target)) noteInput(true); };
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("mousedown", onDown, true);
+    window.addEventListener("touchstart", onDown, { capture: true, passive: false });
+    window.addEventListener("touchend", onUp, { capture: true, passive: false });
+    window.addEventListener("mouseup", onUp, true);
+    window.addEventListener("keydown", () => noteInput(true), true);
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerup", onUp, true);
 
-  // ---------- Vollbild beim ersten Play ----------
-  // Drive bettet diesen Player ohne Vollbild-Erlaubnis ein → wir melden den Play-Klick an den Tracker,
-  // der dann den ganzen Player-Bereich in Vollbild schaltet (dort klappt auch das Querformat auf Android).
-  let fsPref = false, hasPlayed = false, fsSent = false;
-  // 1. Weg: den Vollbild-Button des Players selbst drücken → Drive macht ein echtes Vollbild
-  //    (Player-Icon stimmt, Leiste blendet sich wie gewohnt aus). Muss im selben Tipp/Klick passieren.
-  // 2. Weg (Ersatz): der Tracker schaltet den Player-Bereich in Vollbild.
-  function requestFs() {
-    if (!fsPref || fsSent) return;
-    fsSent = true;
-    const mp = document.getElementById("movie_player");
-    const already = mp && mp.classList.contains("ytp-fullscreen");
-    const btn = document.querySelector(".ytp-fullscreen-button");
-    if (!already && btn) {
-      try { btn.click(); } catch (e) {}
-      setTimeout(() => send({ type: "fs-request" }), 900);   // Tracker prüft, ob schon Vollbild ist
-    } else if (!already) {
-      send({ type: "fs-request" });
-    }
-  }
-  const onUserStart = (ev) => {
-    if (!fsPref || hasPlayed || fsSent) return;
-    if (ev.type === "keydown" && ![" ", "k", "Enter"].includes(ev.key)) return;
-    if (video && !video.paused) return;          // Klick zum Pausieren → nichts tun
-    requestFs();
-  };
-  window.addEventListener("pointerup", onUserStart, true);
-  window.addEventListener("click", onUserStart, true);
-  window.addEventListener("keydown", onUserStart, true);
-
-  // ---------- Leiste automatisch ausblenden (alle Geräte, vor allem iPad) ----------
-  // Einfache Regel, unabhängig von Timern des Players:
-  //   Video läuft  +  seit der letzten Eingabe 2 s (Leiste/Start) bzw. 3 s (sonst) vergangen  →  Leiste weg.
-  // Ein Wächter prüft das 4× pro Sekunde und setzt das Ausblenden immer wieder durch,
-  // falls der Player seine eigenen Stile zurücksetzt.
-  // Erster Tipp bei ausgeblendeter Leiste zeigt sie nur an (löst kein Pause/Play aus).
-  const BAR_QS = ".ytp-chrome-bottom, .ytp-chrome-top, .ytp-gradient-bottom, .ytp-gradient-top";
-  let fsMode = false, barHidden = false, swallowUntil = 0, lastInput = 0, inputDelay = 2000, wasPlaying = false;
-  const mpEl = () => document.getElementById("movie_player");
-  function isPlaying() {
-    if ([...document.querySelectorAll("video")].some((v) => !v.paused && !v.ended)) return true;
-    const mp = mpEl();
-    if (mp && mp.classList.contains("playing-mode")) return true;
-    const p = ytp();
-    try { if (p && typeof p.getPlayerState === "function" && p.getPlayerState() === 1) return true; } catch (e) {}
-    return false;
-  }
-  // Offenes Einstellungs-/Geschwindigkeitsmenü → Leiste nicht wegblenden
-  const popupOpen = () => [...document.querySelectorAll(".ytp-popup")].some((p) => {
-    if (!p.offsetHeight) return false;
-    const cs = getComputedStyle(p);
-    return cs.display !== "none" && cs.visibility !== "hidden" && parseFloat(cs.opacity || "1") > 0.05;
-  });
-  function setBar(hidden) {
-    barHidden = hidden;
-    if (hidden) document.documentElement.setAttribute("data-op-hide", "1"); else document.documentElement.removeAttribute("data-op-hide");
-    const mp = mpEl();
-    if (mp) {
-      mp.classList.toggle("ytp-autohide", hidden);          // eigene Ausblend-Klasse des Players
-      if (hidden) mp.style.setProperty("cursor", "none", "important"); else mp.style.removeProperty("cursor");
-    }
-    document.querySelectorAll(BAR_QS).forEach((el) => {
-      if (hidden) {
-        el.style.setProperty("opacity", "0", "important");
-        el.style.setProperty("visibility", "hidden", "important");
-        el.style.setProperty("pointer-events", "none", "important");
-      } else {
-        el.style.removeProperty("opacity"); el.style.removeProperty("visibility"); el.style.removeProperty("pointer-events");
+    // Vollbild beim ersten Play: im selben Klick Drives eigenen Vollbild-Knopf drücken (echtes Vollbild, Symbol stimmt).
+    // Klappt das nicht (z. B. Safari), springt nach 1 s das Ersatz-Vollbild des Trackers ein.
+    window.addEventListener("click", (ev) => {
+      if (swallowing(ev)) return;
+      const fb = fsBtn();
+      // Im Ersatz-Vollbild des Trackers: Vollbild-Knopf beendet dieses
+      if (fsMode && fb && ev.target && fb.contains(ev.target)) {
+        ev.preventDefault(); ev.stopImmediatePropagation();
+        send({ type: "fs-exit" });
+        return;
       }
+      if (!ev.isTrusted) return;
+      if (fb && fb.contains(ev.target)) return;            // Nutzer drückt selbst Vollbild
+      if (ev.target && ev.target.closest && ev.target.closest('[aria-label*="Pop" i], a[href]')) return;  // "In neuem Fenster öffnen" o. Ä.
+      firstStartFs();
+    }, true);
+    function firstStartFs() {
+      if (!fsPref || fsTried || everPlayed || playing) return;
+      fsTried = true;
+      const fb = fsBtn();
+      if (fb && fb.getAttribute("aria-pressed") !== "true") { try { fb.click(); } catch (e) {} }
+      setTimeout(() => { if (!isFs()) send({ type: "fs-request" }); }, 1000);   // Ersatz: Tracker-Vollbild
+    }
+
+    // Nachrichten: YouTube-Ebene (läuft?) und Tracker (Einstellungen, Vollbild, Diagnose)
+    window.addEventListener("message", (e) => {
+      const d = e.data;
+      if (!d) return;
+      if (d.src === "onepace-yt" && d.type === "first-tap" && /youtube/.test(e.origin)) { firstStartFs(); return; }
+      if (d.src === "onepace-yt" && d.type === "yt-state" && /youtube/.test(e.origin)) {
+        ytSeen = true;
+        if (d.playing && !playing) { noteInput(true); everPlayed = true; }   // Start → nach 2 s weg
+        playing = !!d.playing;
+        return;
+      }
+      if (e.origin !== TRACKER || d.src !== "onepace-tr") return;
+      if (typeof d.fs === "boolean" && (d.type === "prefs" || d.type === "seek")) { fsPref = d.fs; prefsSeen = true; }
+      if (d.type === "fs") fsMode = !!d.on;
+      else if (d.type === "diag") send({ type: "diag-info", info: diag() });
     });
-  }
-  // Zusätzliche Ebene: Stylesheet-Regel an <html> (den Knoten fasst der Player nicht an)
-  const HIDE_CSS = BAR_QS.split(",").map((q) => "html[data-op-hide] " + q.trim()).join(",") +
-    "{opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:none!important}";
-  try { const sh = new CSSStyleSheet(); sh.replaceSync(HIDE_CSS); document.adoptedStyleSheets = [...document.adoptedStyleSheets, sh]; }
-  catch (e) { try { const st = document.createElement("style"); st.textContent = HIDE_CSS; (document.head || document.documentElement).appendChild(st); } catch (e2) {} }
-  // Setzt der Player Stile/Klassen zurück, sofort wieder ausblenden (kein Aufblitzen)
-  const reHide = () => {
-    if (!barHidden) return;
-    const needs = [...document.querySelectorAll(BAR_QS)].some((el) => el.style.getPropertyValue("visibility") !== "hidden") ||
-      !document.documentElement.hasAttribute("data-op-hide");
-    if (needs) setBar(true);
-  };
-  new MutationObserver(reHide).observe(document.documentElement, { attributes: true, attributeFilter: ["style", "class", "data-op-hide"], subtree: true });
-  function noteInput(onBar) { lastInput = Date.now(); inputDelay = onBar ? 2000 : 3000; }
-  setInterval(() => {
-    const playing = isPlaying();
-    if (playing && !wasPlaying) noteInput(true);            // Start (egal wie) → nach 2 s weg
-    wasPlaying = playing;
-    if (!playing || popupOpen()) { if (barHidden) setBar(false); return; }
-    if (Date.now() - lastInput >= inputDelay) { if (!barHidden) setBar(true); else reHide(); }
-  }, 200);
 
-  const inBar = (t) => !!(t && t.closest && t.closest(BAR_QS));
-  const onActivity = (ev) => {
-    if (Date.now() < swallowUntil) { ev.preventDefault(); ev.stopImmediatePropagation(); return; }
-    const tap = ev.type === "touchstart" || ev.type === "pointerdown" || ev.type === "mousedown";
-    if (barHidden && tap) {
-      swallowUntil = Date.now() + 1500;                      // dieser Tipp blendet nur die Leiste ein (bis Finger hoch)
-      ev.preventDefault(); ev.stopImmediatePropagation();
-      setBar(false); noteInput(false);
-      return;
+    function diag() {
+      const yn = (x) => (x ? "ja" : "nein");
+      const ov = overlay();
+      return [`Drive v${VERSION}`, `Bedienebene:${yn(ov)}`, `sichtbar:${yn(overlayShown())}`, `VollbildKnopf:${yn(fsBtn())}`,
+        `YT-Meldung:${yn(ytSeen)}`, `spielt:${yn(playing)}`, `Menue:${yn(menuOpen())}`, `letzteEingabe:${((Date.now() - lastInput) / 1000).toFixed(1)}s`,
+        `Vollbild:${yn(isFs())}`, `TrackerVollbild:${yn(fsMode)}`, `AutoVollbild:${yn(fsPref)}${prefsSeen ? "" : "(?)"}`].join(" | ");
     }
-    if (ev.type === "mousemove" && ev.movementX === 0 && ev.movementY === 0) return;  // Schein-Bewegung nach Tipp
-    if (barHidden && ev.type === "mousemove") setBar(false);
-    noteInput(inBar(ev.target));
-  };
-  const onEnd = (ev) => {
-    if (Date.now() < swallowUntil) {
-      ev.preventDefault(); ev.stopImmediatePropagation();
-      if (ev.type === "touchend" || ev.type === "pointerup" || ev.type === "mouseup") swallowUntil = Math.min(swallowUntil, Date.now() + 250);
-      if (ev.type === "click") swallowUntil = 0;           // Ende dieses Tipps
-      return;
-    }
-    if (inBar(ev.target)) noteInput(true);                   // Eingabe in der Leiste → nach 2 s weg
-    // Im Ersatz-Vollbild des Trackers: Vollbild-Symbol beendet dieses Vollbild
-    if (fsMode && ev.type === "click" && ev.target && ev.target.closest && ev.target.closest(".ytp-fullscreen-button")) {
-      ev.preventDefault(); ev.stopImmediatePropagation();
-      send({ type: "fs-exit" });
-    }
-  };
-  ["touchstart", "pointerdown", "mousedown", "mousemove", "keydown"].forEach((t) => window.addEventListener(t, onActivity, { capture: true, passive: false }));
-  ["touchend", "pointerup", "mouseup", "click", "keyup"].forEach((t) => window.addEventListener(t, onEnd, { capture: true, passive: false }));
-  function setFsMode(on) { fsMode = on; }
-  function diag() {
-    const mp = mpEl(), bar = document.querySelector(".ytp-chrome-bottom");
-    const yn = (x) => (x ? "ja" : "nein");
-    return [`v${VERSION}`, `Player:${yn(mp)}`, `Leisten:${document.querySelectorAll(BAR_QS).length}`, `Videos:${document.querySelectorAll("video").length}`,
-      `spielt:${yn(isPlaying())}`, `versteckt:${yn(barHidden)}`, `Menue:${yn(popupOpen())}`, `Deckkraft:${bar ? getComputedStyle(bar).opacity : "-"}`,
-      `TrackerVollbild:${yn(fsMode)}`, `Klassen:${mp ? mp.className.replace(/\s+/g, " ").slice(0, 120) : "-"}`].join(" | ");
+
+    // beim Tracker melden (bis er antwortet)
+    send({ type: "drive-hello" });
+    const helloTimer = setInterval(() => { if (prefsSeen) clearInterval(helloTimer); else send({ type: "drive-hello" }); }, 2000);
   }
-
-  // Nächste Folge automatisch starten: mehrere Wege, weil der Player je nach Version anders reagiert.
-  // Kann vom Browser blockiert werden (Autoplay-Regeln) – dann passiert einfach nichts.
-  let playTimer = null;
-  function tryPlay() {
-    clearInterval(playTimer);
-    let tries = 0;
-    playTimer = setInterval(() => {
-      tries++;
-      if ((video && !video.paused) || tries > 30) { clearInterval(playTimer); return; }
-      try {
-        const mp = document.getElementById("movie_player");
-        if (mp && typeof mp.playVideo === "function") mp.playVideo();
-        else if (video) video.play().catch(() => {});
-        else { const b = document.querySelector(".ytp-large-play-button, .ytp-play-button"); if (b) b.click(); }
-      } catch (e) {}
-    }, 500);
-  }
-
-  // final=true beim ersten "playing": dann bleibt die Stelle sicher, auch wenn der Player beim Start zurücksetzt
-  function trySeek(final) {
-    if (!video || pendingSeek == null || video.readyState < 1) return;
-    if (Math.abs(video.currentTime - pendingSeek) > 3) seekNow(pendingSeek);
-    if (final) pendingSeek = null;
-  }
-
-  function report(paused) {
-    if (!armed || !video) return;
-    const t = video.currentTime, d = video.duration;
-    if (!isFinite(t) || t < 2) return;
-    send({ type: "pos", t, d: isFinite(d) ? d : 0, paused: !!paused });
-    lastSent = Date.now();
-  }
-
-  function attach(v) {
-    video = v;
-    v.addEventListener("loadedmetadata", () => trySeek(false));
-    v.addEventListener("playing", () => trySeek(true));
-    v.addEventListener("play", () => {
-      // Falls der Start nicht über unseren Klick-Haken lief (z. B. Tippen auf dem Handy): nur mit frischer Nutzeraktion
-      const ua = navigator.userActivation;
-      if (!hasPlayed && ua && ua.isActive) requestFs();
-      hasPlayed = true;
-    });
-    v.addEventListener("pause", () => { if (!v.ended) report(true); });
-    v.addEventListener("seeked", () => { if (v.paused) report(true); });
-    v.addEventListener("timeupdate", () => { if (!v.paused && Date.now() - lastSent > 10000) report(false); });
-    v.addEventListener("ended", () => send({ type: "ended", d: v.duration }));
-    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") report(true); });
-    window.addEventListener("pagehide", () => report(true));
-    send({ type: "ready" });
-    setTimeout(() => { armed = true; }, 5000);
-  }
-
-  send({ type: "hello" });   // sofort melden, auch bevor das Video-Element existiert
-
-  const find = () => {
-    const v = document.querySelector("video");
-    if (v && v !== video) attach(v);
-  };
-  find();
-  new MutationObserver(find).observe(document.documentElement, { childList: true, subtree: true });
 })();
