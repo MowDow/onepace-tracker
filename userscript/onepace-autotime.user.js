@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         One Pace Tracker – Auto-Zeit
 // @namespace    https://mowdow.github.io/onepace-tracker/
-// @version      1.8.0
+// @version      1.9.0
 // @description  Meldet die Abspielposition des eingebetteten Drive-Players an den One Pace Tracker und springt beim Laden an die gespeicherte Stelle.
 // @match        https://youtube.googleapis.com/embed/*
 // @match        https://www.youtube.com/embed/*
@@ -14,7 +14,7 @@
 (function () {
   "use strict";
   const TRACKER = "https://mowdow.github.io";   // Nachrichten gehen nur an diese Seite
-  const VERSION = "1.8.0";
+  const VERSION = "1.9.0";
   if (window.top === window) return;              // nur eingebettet (im Tracker) aktiv
 
   let video = null;
@@ -38,6 +38,8 @@
       tryPlay();
     } else if (d.type === "fs") {
       setFsMode(!!d.on);
+    } else if (d.type === "diag") {
+      send({ type: "diag-info", info: diag() });
     } else if (d.type === "resume" && d.t >= 0) {
       armed = true;
       resumeAt(d.t);
@@ -117,60 +119,107 @@
   window.addEventListener("click", onUserStart, true);
   window.addEventListener("keydown", onUserStart, true);
 
-  // ---------- Leiste im Vollbild automatisch ausblenden ----------
-  // Auf Touch-Geräten bleibt die Player-Leiste im (Tracker-)Vollbild sonst stehen.
-  // Erster Tipp bei ausgeblendeter Leiste zeigt sie nur an (wie gewohnt), löst also kein Pause/Play aus.
-  const BAR_SEL = [".ytp-chrome-bottom", ".ytp-gradient-bottom", ".ytp-chrome-top", ".ytp-gradient-top"];
-  let fsMode = false, barHidden = false, hideTimer = null, swallowUntil = 0, barInputAt = 0;
-  function setBar(hidden) {
-    barHidden = hidden;
-    for (const sel of BAR_SEL) {
-      document.querySelectorAll(sel).forEach((el) => {
-        if (hidden) { el.style.setProperty("opacity", "0", "important"); el.style.setProperty("pointer-events", "none", "important"); el.style.setProperty("transition", "opacity .3s", "important"); }
-        else { el.style.removeProperty("opacity"); el.style.removeProperty("pointer-events"); }
-      });
-    }
-    const mp = document.getElementById("movie_player");
-    if (mp) { if (hidden) mp.style.setProperty("cursor", "none", "important"); else mp.style.removeProperty("cursor"); }
+  // ---------- Leiste automatisch ausblenden (alle Geräte, vor allem iPad) ----------
+  // Einfache Regel, unabhängig von Timern des Players:
+  //   Video läuft  +  seit der letzten Eingabe 2 s (Leiste/Start) bzw. 3 s (sonst) vergangen  →  Leiste weg.
+  // Ein Wächter prüft das 4× pro Sekunde und setzt das Ausblenden immer wieder durch,
+  // falls der Player seine eigenen Stile zurücksetzt.
+  // Erster Tipp bei ausgeblendeter Leiste zeigt sie nur an (löst kein Pause/Play aus).
+  const BAR_QS = ".ytp-chrome-bottom, .ytp-chrome-top, .ytp-gradient-bottom, .ytp-gradient-top";
+  let fsMode = false, barHidden = false, swallowUntil = 0, lastInput = 0, inputDelay = 2000, wasPlaying = false;
+  const mpEl = () => document.getElementById("movie_player");
+  function isPlaying() {
+    if ([...document.querySelectorAll("video")].some((v) => !v.paused && !v.ended)) return true;
+    const mp = mpEl();
+    if (mp && mp.classList.contains("playing-mode")) return true;
+    const p = ytp();
+    try { if (p && typeof p.getPlayerState === "function" && p.getPlayerState() === 1) return true; } catch (e) {}
+    return false;
   }
   // Offenes Einstellungs-/Geschwindigkeitsmenü → Leiste nicht wegblenden
-  const popupOpen = () => [...document.querySelectorAll(".ytp-popup")].some((p) => p.offsetParent !== null && getComputedStyle(p).display !== "none");
-  function hideIfPlaying() { if (video && !video.paused && !popupOpen()) setBar(true); }
-  function hideIn(ms) { clearTimeout(hideTimer); hideTimer = setTimeout(hideIfPlaying, ms); }
-  function armHide() {
-    if (!fsMode) return;
-    const sinceBar = Date.now() - barInputAt;      // kurz nach einer Leisten-Eingabe gilt deren 2-s-Frist
-    hideIn(sinceBar < 2000 ? 2000 - sinceBar : 3000);
+  const popupOpen = () => [...document.querySelectorAll(".ytp-popup")].some((p) => {
+    if (!p.offsetHeight) return false;
+    const cs = getComputedStyle(p);
+    return cs.display !== "none" && cs.visibility !== "hidden" && parseFloat(cs.opacity || "1") > 0.05;
+  });
+  function setBar(hidden) {
+    barHidden = hidden;
+    if (hidden) document.documentElement.setAttribute("data-op-hide", "1"); else document.documentElement.removeAttribute("data-op-hide");
+    const mp = mpEl();
+    if (mp) {
+      mp.classList.toggle("ytp-autohide", hidden);          // eigene Ausblend-Klasse des Players
+      if (hidden) mp.style.setProperty("cursor", "none", "important"); else mp.style.removeProperty("cursor");
+    }
+    document.querySelectorAll(BAR_QS).forEach((el) => {
+      if (hidden) {
+        el.style.setProperty("opacity", "0", "important");
+        el.style.setProperty("visibility", "hidden", "important");
+        el.style.setProperty("pointer-events", "none", "important");
+      } else {
+        el.style.removeProperty("opacity"); el.style.removeProperty("visibility"); el.style.removeProperty("pointer-events");
+      }
+    });
   }
-  function setFsMode(on) {
-    fsMode = on;
-    if (on) armHide();      // beim Verlassen nichts zurücksetzen – eine laufende 2-s-Frist bleibt bestehen
-  }
+  // Zusätzliche Ebene: Stylesheet-Regel an <html> (den Knoten fasst der Player nicht an)
+  const HIDE_CSS = BAR_QS.split(",").map((q) => "html[data-op-hide] " + q.trim()).join(",") +
+    "{opacity:0!important;visibility:hidden!important;pointer-events:none!important;transition:none!important}";
+  try { const sh = new CSSStyleSheet(); sh.replaceSync(HIDE_CSS); document.adoptedStyleSheets = [...document.adoptedStyleSheets, sh]; }
+  catch (e) { try { const st = document.createElement("style"); st.textContent = HIDE_CSS; (document.head || document.documentElement).appendChild(st); } catch (e2) {} }
+  // Setzt der Player Stile/Klassen zurück, sofort wieder ausblenden (kein Aufblitzen)
+  const reHide = () => {
+    if (!barHidden) return;
+    const needs = [...document.querySelectorAll(BAR_QS)].some((el) => el.style.getPropertyValue("visibility") !== "hidden") ||
+      !document.documentElement.hasAttribute("data-op-hide");
+    if (needs) setBar(true);
+  };
+  new MutationObserver(reHide).observe(document.documentElement, { attributes: true, attributeFilter: ["style", "class", "data-op-hide"], subtree: true });
+  function noteInput(onBar) { lastInput = Date.now(); inputDelay = onBar ? 2000 : 3000; }
+  setInterval(() => {
+    const playing = isPlaying();
+    if (playing && !wasPlaying) noteInput(true);            // Start (egal wie) → nach 2 s weg
+    wasPlaying = playing;
+    if (!playing || popupOpen()) { if (barHidden) setBar(false); return; }
+    if (Date.now() - lastInput >= inputDelay) { if (!barHidden) setBar(true); else reHide(); }
+  }, 200);
+
+  const inBar = (t) => !!(t && t.closest && t.closest(BAR_QS));
   const onActivity = (ev) => {
+    if (Date.now() < swallowUntil) { ev.preventDefault(); ev.stopImmediatePropagation(); return; }
     const tap = ev.type === "touchstart" || ev.type === "pointerdown" || ev.type === "mousedown";
     if (barHidden && tap) {
-      swallowUntil = Date.now() + 400;          // dieser Tipp blendet nur die Leiste ein
+      swallowUntil = Date.now() + 1500;                      // dieser Tipp blendet nur die Leiste ein (bis Finger hoch)
       ev.preventDefault(); ev.stopImmediatePropagation();
-      setBar(false);
-      hideIn(3000);                              // ohne weitere Eingabe nach 3 s wieder weg
+      setBar(false); noteInput(false);
       return;
-    } else if (barHidden && ev.type !== "keydown") {
-      setBar(false);
     }
-    if (fsMode) armHide();
+    if (ev.type === "mousemove" && ev.movementX === 0 && ev.movementY === 0) return;  // Schein-Bewegung nach Tipp
+    if (barHidden && ev.type === "mousemove") setBar(false);
+    noteInput(inBar(ev.target));
   };
-  // Eingabe direkt in der Leiste (Play, ±10 s, Zeitleiste …) → Leiste nach 2 s ausblenden
-  const onBarInput = (ev) => {
-    if (Date.now() < swallowUntil) return;
-    const t = ev.target;
-    if (!t || !t.closest || !t.closest(".ytp-chrome-bottom, .ytp-chrome-top")) return;
-    barInputAt = Date.now();
-    hideIn(2000);
+  const onEnd = (ev) => {
+    if (Date.now() < swallowUntil) {
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      if (ev.type === "touchend" || ev.type === "pointerup" || ev.type === "mouseup") swallowUntil = Math.min(swallowUntil, Date.now() + 250);
+      if (ev.type === "click") swallowUntil = 0;           // Ende dieses Tipps
+      return;
+    }
+    if (inBar(ev.target)) noteInput(true);                   // Eingabe in der Leiste → nach 2 s weg
+    // Im Ersatz-Vollbild des Trackers: Vollbild-Symbol beendet dieses Vollbild
+    if (fsMode && ev.type === "click" && ev.target && ev.target.closest && ev.target.closest(".ytp-fullscreen-button")) {
+      ev.preventDefault(); ev.stopImmediatePropagation();
+      send({ type: "fs-exit" });
+    }
   };
-  const swallow = (ev) => { if (Date.now() < swallowUntil) { ev.preventDefault(); ev.stopImmediatePropagation(); } };
   ["touchstart", "pointerdown", "mousedown", "mousemove", "keydown"].forEach((t) => window.addEventListener(t, onActivity, { capture: true, passive: false }));
-  ["touchend", "pointerup", "mouseup", "click"].forEach((t) => window.addEventListener(t, swallow, { capture: true, passive: false }));
-  ["pointerup", "click", "keyup"].forEach((t) => window.addEventListener(t, onBarInput, true));
+  ["touchend", "pointerup", "mouseup", "click", "keyup"].forEach((t) => window.addEventListener(t, onEnd, { capture: true, passive: false }));
+  function setFsMode(on) { fsMode = on; }
+  function diag() {
+    const mp = mpEl(), bar = document.querySelector(".ytp-chrome-bottom");
+    const yn = (x) => (x ? "ja" : "nein");
+    return [`v${VERSION}`, `Player:${yn(mp)}`, `Leisten:${document.querySelectorAll(BAR_QS).length}`, `Videos:${document.querySelectorAll("video").length}`,
+      `spielt:${yn(isPlaying())}`, `versteckt:${yn(barHidden)}`, `Menue:${yn(popupOpen())}`, `Deckkraft:${bar ? getComputedStyle(bar).opacity : "-"}`,
+      `TrackerVollbild:${yn(fsMode)}`, `Klassen:${mp ? mp.className.replace(/\s+/g, " ").slice(0, 120) : "-"}`].join(" | ");
+  }
 
   // Nächste Folge automatisch starten: mehrere Wege, weil der Player je nach Version anders reagiert.
   // Kann vom Browser blockiert werden (Autoplay-Regeln) – dann passiert einfach nichts.
@@ -215,8 +264,7 @@
       if (!hasPlayed && ua && ua.isActive) requestFs();
       hasPlayed = true;
     });
-    v.addEventListener("pause", () => { if (!v.ended) report(true); clearTimeout(hideTimer); setBar(false); });
-    v.addEventListener("playing", () => { if (fsMode) armHide(); });
+    v.addEventListener("pause", () => { if (!v.ended) report(true); });
     v.addEventListener("seeked", () => { if (v.paused) report(true); });
     v.addEventListener("timeupdate", () => { if (!v.paused && Date.now() - lastSent > 10000) report(false); });
     v.addEventListener("ended", () => send({ type: "ended", d: v.duration }));

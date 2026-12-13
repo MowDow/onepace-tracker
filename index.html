@@ -633,7 +633,7 @@ function renderPosRow() {
   };
   inp.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); save(); } });
   const form = el("div", { class: "posForm" }, inp, el("button", { class: "btn small", onclick: save }, "Zeit speichern"),
-    el("span", { class: "usState" + (usSeen ? (verLt(usVer, US_MIN) ? " old" : " on") : "") },
+    el("span", { class: "usState" + (usSeen ? (verLt(usVer, US_MIN) ? " old" : " on") : ""), title: "Antippen für Diagnose", style: "cursor:pointer", onclick: requestDiag },
       !usSeen ? "Auto-Zeit: Userscript nicht aktiv"
       : verLt(usVer, US_MIN) ? `● Userscript ${usVer ? "v" + usVer : "alt"} – bitte auf v${US_MIN} aktualisieren`
       : `● Auto-Zeit aktiv · v${usVer}`));
@@ -664,6 +664,11 @@ window.addEventListener("message", (ev) => {
     if (d.paused) { /* list tag aktualisieren */ render(); }
   } else if (d.type === "ended") {
     onEnded(k);
+  } else if (d.type === "fs-exit") {
+    if (fsEl() === $("player")) { try { (document.exitFullscreen || document.webkitExitFullscreen).call(document); } catch (e) {} }
+  } else if (d.type === "diag-info") {
+    clearTimeout(diagWait);
+    showDiag(String(d.info || ""));
   } else if (d.type === "fs-request") {
     if (prefs.autoFs && fsDoneKey !== k) { fsDoneKey = k; enterFs(true); }
   } else if (d.type === "resume-ack") {
@@ -683,6 +688,21 @@ function checkInterrupted() {
   interrupted = p.k;
 }
 let interrupted = null;
+
+// ---------- Diagnose (Tipp auf die Versionsanzeige) ----------
+let diagWait = null;
+function showDiag(text) {
+  const t = $("toast"); t.textContent = "";
+  t.append(el("span", { style: "font-size:12px;line-height:1.4;word-break:break-word" }, "Diagnose: " + text));
+  t.append(el("button", { class: "btn small ghost", onclick: () => { try { navigator.clipboard.writeText(text); } catch (e) {} hideToast(); } }, "Kopieren"));
+  t.classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(hideToast, 20000);
+}
+function requestDiag() {
+  if (!usSource) { showDiag("Userscript hat sich nicht gemeldet (läuft im Player nicht)."); return; }
+  try { usSource.postMessage({ src: "onepace-tr", type: "diag" }, "*"); } catch (e) {}
+  clearTimeout(diagWait);
+  diagWait = setTimeout(() => showDiag(`keine Antwort vom Userscript (v${usVer || "?"}) – evtl. veraltet`), 2000);
+}
 
 // ---------- Vollbild ----------
 const fsEl = () => document.fullscreenElement || document.webkitFullscreenElement;
@@ -750,7 +770,7 @@ function renderToggles() {
     mk("autoPlay", "Nächste Folge automatisch starten", "experimentell – kann vom Browser blockiert werden", !prefs.autoNext),
     mk("autoFs", "Beim ersten Play Vollbild", "Android: zusätzlich Querformat"),
   );
-  if (usSeen && verLt(usVer, "1.8.0")) box.append(el("div", { class: "toggleNote" }, "Neue Player-Funktionen brauchen Userscript v1.8.0 – bitte aktualisieren."));
+  if (usSeen && verLt(usVer, "1.9.0")) box.append(el("div", { class: "toggleNote" }, "Neue Player-Funktionen brauchen Userscript v1.9.0 – bitte aktualisieren."));
   if (!usSeen) box.append(el("div", { class: "toggleNote" }, "Funktioniert nur mit installiertem Auto-Zeit-Userscript."));
 }
 
